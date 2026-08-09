@@ -495,11 +495,13 @@ export class ContentModerationService {
     page?: number;
     limit?: number;
     pricing?: 'all' | 'paid' | 'free';
+    q?: string;
   }) {
     const page = parsePage(query.page);
     const limit = parsePageLimit(query.limit);
     const skip = pageSkip(page, limit);
     const pricing = query.pricing ?? 'all';
+    const term = this.normalizeSearch(query.q);
 
     const priceFilter =
       pricing === 'paid'
@@ -510,6 +512,23 @@ export class ContentModerationService {
 
     const where = {
       ...(priceFilter !== undefined ? { price: priceFilter } : {}),
+      ...(term
+        ? {
+            OR: [
+              { title: { contains: term, mode: 'insensitive' as const } },
+              {
+                artist: {
+                  displayName: { contains: term, mode: 'insensitive' as const },
+                },
+              },
+              {
+                album: {
+                  title: { contains: term, mode: 'insensitive' as const },
+                },
+              },
+            ],
+          }
+        : {}),
     };
 
     const [rows, total] = await Promise.all([
@@ -536,15 +555,73 @@ export class ContentModerationService {
     );
   }
 
+  /** Catalogue albums paginé (recherche contrôles). */
+  async listAlbumsCatalog(query: {
+    page?: number;
+    limit?: number;
+    q?: string;
+  }) {
+    const page = parsePage(query.page);
+    const limit = parsePageLimit(query.limit);
+    const skip = pageSkip(page, limit);
+    const term = this.normalizeSearch(query.q);
+
+    const where = term
+      ? {
+          OR: [
+            { title: { contains: term, mode: 'insensitive' as const } },
+            {
+              artist: {
+                displayName: { contains: term, mode: 'insensitive' as const },
+              },
+            },
+          ],
+        }
+      : {};
+
+    const [rows, total] = await Promise.all([
+      this.prisma.album.findMany({
+        where,
+        skip,
+        take: limit,
+        orderBy: { createdAt: 'desc' },
+        include: {
+          artist: {
+            select: { id: true, displayName: true, userId: true },
+          },
+          _count: { select: { tracks: true } },
+        },
+      }),
+      this.prisma.album.count({ where }),
+    ]);
+
+    return toPageResult(
+      rows.map((a) => ({
+        id: a.id,
+        title: a.title,
+        coverUrl: a.coverUrl,
+        price: a.price == null ? null : Number(a.price),
+        createdAt: a.createdAt.toISOString(),
+        trackCount: a._count.tracks,
+        artist: a.artist,
+      })),
+      total,
+      page,
+      limit,
+    );
+  }
+
   /** Catalogue covers paginé (titres avec cover propre + albums). */
   async listCoversCatalog(query: {
     page?: number;
     limit?: number;
     kind?: 'all' | 'track' | 'album';
+    q?: string;
   }) {
     const page = parsePage(query.page);
     const limit = parsePageLimit(query.limit);
     const kind = query.kind ?? 'all';
+    const term = this.normalizeSearch(query.q);
 
     type CoverItem = {
       targetType: 'TRACK_COVER' | 'ALBUM_COVER';
@@ -556,10 +633,22 @@ export class ContentModerationService {
     };
 
     const items: CoverItem[] = [];
+    const textOr = term
+      ? {
+          OR: [
+            { title: { contains: term, mode: 'insensitive' as const } },
+            {
+              artist: {
+                displayName: { contains: term, mode: 'insensitive' as const },
+              },
+            },
+          ],
+        }
+      : {};
 
     if (kind === 'all' || kind === 'track') {
       const tracks = await this.prisma.track.findMany({
-        where: { coverUrl: { not: null } },
+        where: { coverUrl: { not: null }, ...textOr },
         orderBy: { createdAt: 'desc' },
         include: {
           artist: {
@@ -582,6 +671,7 @@ export class ContentModerationService {
 
     if (kind === 'all' || kind === 'album') {
       const albums = await this.prisma.album.findMany({
+        where: textOr,
         orderBy: { createdAt: 'desc' },
         include: {
           artist: {
@@ -610,6 +700,12 @@ export class ContentModerationService {
     const skip = pageSkip(page, limit);
     const pageItems = items.slice(skip, skip + limit);
     return toPageResult(pageItems, total, page, limit);
+  }
+
+  private normalizeSearch(q?: string): string | undefined {
+    const term = q?.trim();
+    if (!term) return undefined;
+    return term.slice(0, 100);
   }
 
   private assertOutcomeAllowed(

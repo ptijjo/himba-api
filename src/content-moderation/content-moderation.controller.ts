@@ -7,6 +7,7 @@ import { Roles } from '../auth/decorators/roles.decorator';
 import { PagePaginationQueryDto } from '../common/pagination/page.dto';
 import { ContentModerationService } from './content-moderation.service';
 import {
+  AlbumCatalogQueryDto,
   ContentCatalogQueryDto,
   ContentSampleQueryDto,
   CoverCatalogQueryDto,
@@ -45,6 +46,13 @@ export class ContentModerationController {
   @Roles(UserRole.ADMIN)
   listCovers(@Query() query: CoverCatalogQueryDto) {
     return this.contentModeration.listCoversCatalog(query);
+  }
+
+  /** Liste albums — avant `albums/:id` pour éviter le conflit de route. */
+  @Get('moderation/content/albums')
+  @Roles(UserRole.ADMIN)
+  listAlbums(@Query() query: AlbumCatalogQueryDto) {
+    return this.contentModeration.listAlbumsCatalog(query);
   }
 
   @Get('moderation/content/reviews')
