@@ -10,6 +10,8 @@ import {
 import { ConfigService } from '@nestjs/config';
 import {
   Artist,
+  ArtistKycDocType,
+  ArtistKycMethod,
   ArtistKycStatus,
   UserRole,
 } from '../generated/prisma/client';
@@ -31,6 +33,9 @@ export type ArtistMeResponse = {
   avatarUrl: string | null;
   stripeAccountId: string | null;
   kycStatus: ArtistKycStatus;
+  kycMethod: ArtistKycMethod | null;
+  kycRejectReason: string | null;
+  manualKycSubmittedAt: Date | null;
   chargesEnabled: boolean;
   payoutsEnabled: boolean;
   detailsSubmitted: boolean;
@@ -153,7 +158,12 @@ export class ArtistsService {
       stripeAccountId = account.id;
       await this.prisma.artist.update({
         where: { id: artist.id },
-        data: { stripeAccountId },
+        data: { stripeAccountId, kycMethod: ArtistKycMethod.STRIPE },
+      });
+    } else if (artist.kycMethod !== ArtistKycMethod.STRIPE) {
+      await this.prisma.artist.update({
+        where: { id: artist.id },
+        data: { kycMethod: ArtistKycMethod.STRIPE },
       });
     }
 
@@ -436,5 +446,278 @@ export class ArtistsService {
     if (artist.userId !== actor.id) {
       throw new ForbiddenException('Artiste non propriétaire');
     }
+  }
+
+  /**
+   * Choisir le canal KYC (Stripe diaspora vs manuel UEMOA).
+   * Impossible si déjà VERIFIED.
+   */
+  async chooseKycMethod(
+    userId: string,
+    method: ArtistKycMethod,
+  ): Promise<ArtistMeResponse> {
+    const artist = await this.requireArtistByUser(userId);
+    if (artist.kycStatus === ArtistKycStatus.VERIFIED) {
+      throw new BadRequestException('KYC déjà validé');
+    }
+    await this.prisma.artist.update({
+      where: { id: artist.id },
+      data: {
+        kycMethod: method,
+        kycRejectReason: null,
+      },
+    });
+    return (await this.findByUserId(userId))!;
+  }
+
+  /**
+   * Upload / remplacement d’une pièce KYC manuel → bucket himba-kyc.
+   * 1. Vérifier profil + méthode MANUAL
+   * 2. Upload R2
+   * 3. Upsert ArtistKycDocument (supprime l’ancien objet R2 si remplacé)
+   */
+  async uploadKycDocument(
+    userId: string,
+    docType: ArtistKycDocType,
+    file: Express.Multer.File,
+  ): Promise<{ docType: ArtistKycDocType; uploaded: true }> {
+    const artist = await this.requireArtistByUser(userId);
+    if (artist.kycStatus === ArtistKycStatus.VERIFIED) {
+      throw new BadRequestException('KYC déjà validé');
+    }
+    if (
+      artist.kycMethod &&
+      artist.kycMethod !== ArtistKycMethod.MANUAL
+    ) {
+      throw new BadRequestException(
+        'Canal KYC Stripe actif — utilise l’onboarding Stripe',
+      );
+    }
+
+    if (!artist.kycMethod) {
+      await this.prisma.artist.update({
+        where: { id: artist.id },
+        data: { kycMethod: ArtistKycMethod.MANUAL },
+      });
+    }
+
+    const existing = await this.prisma.artistKycDocument.findUnique({
+      where: {
+        artistId_docType: { artistId: artist.id, docType },
+      },
+    });
+
+    const uploaded = await this.storage.uploadKycDocument(
+      file,
+      artist.id,
+      docType,
+    );
+
+    await this.prisma.artistKycDocument.upsert({
+      where: {
+        artistId_docType: { artistId: artist.id, docType },
+      },
+      create: {
+        artistId: artist.id,
+        docType,
+        objectKey: uploaded.objectKey,
+        mimeType: uploaded.mimeType,
+      },
+      update: {
+        objectKey: uploaded.objectKey,
+        mimeType: uploaded.mimeType,
+      },
+    });
+
+    // Remise en PENDING si resoumission après rejet
+    await this.prisma.artist.update({
+      where: { id: artist.id },
+      data: {
+        kycStatus: ArtistKycStatus.PENDING,
+        manualKycSubmittedAt: null,
+        kycRejectReason: null,
+        detailsSubmitted: false,
+      },
+    });
+
+    if (existing?.objectKey && existing.objectKey !== uploaded.objectKey) {
+      await this.storage.deleteKycObject(existing.objectKey).catch(() => undefined);
+    }
+
+    return { docType, uploaded: true };
+  }
+
+  /**
+   * Soumettre le dossier manuel (ID_FRONT + SELFIE minimum).
+   */
+  async submitManualKyc(userId: string): Promise<ArtistMeResponse> {
+    const artist = await this.requireArtistByUser(userId);
+    if (artist.kycMethod !== ArtistKycMethod.MANUAL) {
+      throw new BadRequestException('Choisis d’abord le KYC manuel');
+    }
+    if (artist.kycStatus === ArtistKycStatus.VERIFIED) {
+      throw new BadRequestException('KYC déjà validé');
+    }
+
+    const docs = await this.prisma.artistKycDocument.findMany({
+      where: { artistId: artist.id },
+    });
+    const types = new Set(docs.map((d) => d.docType));
+    if (
+      !types.has(ArtistKycDocType.ID_FRONT) ||
+      !types.has(ArtistKycDocType.SELFIE)
+    ) {
+      throw new BadRequestException(
+        'Documents requis : recto pièce d’identité + selfie',
+      );
+    }
+
+    await this.prisma.artist.update({
+      where: { id: artist.id },
+      data: {
+        manualKycSubmittedAt: new Date(),
+        detailsSubmitted: true,
+        kycStatus: ArtistKycStatus.PENDING,
+        kycRejectReason: null,
+      },
+    });
+
+    return (await this.findByUserId(userId))!;
+  }
+
+  /** Liste admin des dossiers manuels soumis. */
+  async listManualKycForAdmin(status?: ArtistKycStatus) {
+    const where = {
+      kycMethod: ArtistKycMethod.MANUAL,
+      manualKycSubmittedAt: { not: null },
+      ...(status ? { kycStatus: status } : {}),
+    };
+    const rows = await this.prisma.artist.findMany({
+      where,
+      orderBy: { manualKycSubmittedAt: 'asc' },
+      take: 50,
+      select: {
+        id: true,
+        displayName: true,
+        kycStatus: true,
+        kycRejectReason: true,
+        manualKycSubmittedAt: true,
+        userId: true,
+        user: { select: { email: true, username: true } },
+        _count: { select: { kycDocuments: true } },
+      },
+    });
+    return {
+      items: rows.map((r) => ({
+        id: r.id,
+        displayName: r.displayName,
+        kycStatus: r.kycStatus,
+        kycRejectReason: r.kycRejectReason,
+        manualKycSubmittedAt: r.manualKycSubmittedAt,
+        userId: r.userId,
+        email: r.user.email,
+        username: r.user.username,
+        documentsCount: r._count.kycDocuments,
+      })),
+    };
+  }
+
+  /** Détail admin + URLs signées courtes (pas de log des URLs). */
+  async getManualKycForAdmin(artistId: string) {
+    const artist = await this.prisma.artist.findUnique({
+      where: { id: artistId },
+      include: {
+        kycDocuments: true,
+        user: { select: { email: true, username: true } },
+      },
+    });
+    if (!artist || artist.kycMethod !== ArtistKycMethod.MANUAL) {
+      throw new NotFoundException('Dossier KYC manuel introuvable');
+    }
+
+    const documents = await Promise.all(
+      artist.kycDocuments.map(async (doc) => ({
+        docType: doc.docType,
+        mimeType: doc.mimeType,
+        createdAt: doc.createdAt,
+        signedUrl: await this.storage.getKycSignedUrl(doc.objectKey),
+      })),
+    );
+
+    return {
+      id: artist.id,
+      displayName: artist.displayName,
+      kycStatus: artist.kycStatus,
+      kycRejectReason: artist.kycRejectReason,
+      manualKycSubmittedAt: artist.manualKycSubmittedAt,
+      email: artist.user.email,
+      username: artist.user.username,
+      documents,
+    };
+  }
+
+  /**
+   * Admin valide le KYC manuel → VERIFIED + rôle ARTIST.
+   */
+  async approveManualKyc(artistId: string): Promise<void> {
+    const artist = await this.prisma.artist.findUnique({
+      where: { id: artistId },
+    });
+    if (!artist || artist.kycMethod !== ArtistKycMethod.MANUAL) {
+      throw new NotFoundException('Dossier KYC manuel introuvable');
+    }
+    if (!artist.manualKycSubmittedAt) {
+      throw new BadRequestException('Dossier non soumis');
+    }
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.artist.update({
+        where: { id: artistId },
+        data: {
+          kycStatus: ArtistKycStatus.VERIFIED,
+          chargesEnabled: true,
+          payoutsEnabled: true,
+          detailsSubmitted: true,
+          kycRejectReason: null,
+        },
+      });
+      const user = await tx.user.findUnique({ where: { id: artist.userId } });
+      if (user?.role === UserRole.LISTENER) {
+        await tx.user.update({
+          where: { id: artist.userId },
+          data: { role: UserRole.ARTIST },
+        });
+      }
+    });
+  }
+
+  /** Admin refuse le KYC manuel → RESTRICTED + motif. */
+  async rejectManualKyc(artistId: string, reason: string): Promise<void> {
+    const artist = await this.prisma.artist.findUnique({
+      where: { id: artistId },
+    });
+    if (!artist || artist.kycMethod !== ArtistKycMethod.MANUAL) {
+      throw new NotFoundException('Dossier KYC manuel introuvable');
+    }
+
+    await this.prisma.artist.update({
+      where: { id: artistId },
+      data: {
+        kycStatus: ArtistKycStatus.RESTRICTED,
+        kycRejectReason: reason.trim(),
+        chargesEnabled: false,
+        payoutsEnabled: false,
+      },
+    });
+  }
+
+  private async requireArtistByUser(userId: string): Promise<Artist> {
+    const artist = await this.prisma.artist.findUnique({ where: { userId } });
+    if (!artist) {
+      throw new NotFoundException(
+        'Profil artiste introuvable — utilise POST /artists/become d’abord',
+      );
+    }
+    return artist;
   }
 }

@@ -22,6 +22,12 @@ import { UsersService } from './users.service';
 export class UsersModerationController {
   constructor(private readonly usersService: UsersService) {}
 
+  @Get('moderation/users/stats')
+  @Roles(UserRole.ADMIN)
+  signupStats() {
+    return this.usersService.getSignupStatsForAdmin();
+  }
+
   @Get('moderation/users')
   @Roles(UserRole.ADMIN)
   listForAdmin(@Query() query: AdminUsersQueryDto) {

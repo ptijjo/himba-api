@@ -309,4 +309,175 @@ export class UsersService {
       message: `Compte « ${existing.username} » supprimé.`,
     };
   }
+
+  /**
+   * Stats ADMIN — inscriptions (total + jour / semaine / mois + séries).
+   * Basé sur User.createdAt (UTC).
+   */
+  async getSignupStatsForAdmin(): Promise<AdminSignupStatsResponse> {
+    const now = new Date();
+    const startOfToday = startOfUtcDay(now);
+    const startOfWeek = startOfUtcWeek(now);
+    const startOfMonth = startOfUtcMonth(now);
+    const dailyFrom = addUtcDays(startOfToday, -29);
+    const weeklyFrom = addUtcDays(startOfUtcWeek(now), -7 * 11);
+    const monthlyFrom = addUtcMonths(startOfUtcMonth(now), -11);
+    const earliest = minDate(dailyFrom, weeklyFrom, monthlyFrom);
+
+    const [total, today, week, month, rows] = await Promise.all([
+      this.prisma.user.count(),
+      this.prisma.user.count({ where: { createdAt: { gte: startOfToday } } }),
+      this.prisma.user.count({ where: { createdAt: { gte: startOfWeek } } }),
+      this.prisma.user.count({ where: { createdAt: { gte: startOfMonth } } }),
+      this.prisma.user.findMany({
+        where: { createdAt: { gte: earliest } },
+        select: { createdAt: true },
+        orderBy: { createdAt: 'asc' },
+      }),
+    ]);
+
+    const dates = rows.map((r) => r.createdAt);
+
+    return {
+      totals: { all: total, today, week, month },
+      series: {
+        daily: buildCountDailySeries(dates, dailyFrom, startOfToday),
+        weekly: buildCountWeeklySeries(dates, weeklyFrom, startOfWeek),
+        monthly: buildCountMonthlySeries(dates, monthlyFrom, startOfMonth),
+      },
+    };
+  }
+}
+
+export type AdminSignupStatsResponse = {
+  totals: {
+    all: number;
+    today: number;
+    week: number;
+    month: number;
+  };
+  series: {
+    daily: AdminSignupPoint[];
+    weekly: AdminSignupPoint[];
+    monthly: AdminSignupPoint[];
+  };
+};
+
+export type AdminSignupPoint = {
+  key: string;
+  label: string;
+  count: number;
+};
+
+function startOfUtcDay(d: Date): Date {
+  return new Date(
+    Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()),
+  );
+}
+
+function startOfUtcWeek(d: Date): Date {
+  const day = startOfUtcDay(d);
+  const weekday = day.getUTCDay();
+  const mondayOffset = weekday === 0 ? -6 : 1 - weekday;
+  return addUtcDays(day, mondayOffset);
+}
+
+function startOfUtcMonth(d: Date): Date {
+  return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1));
+}
+
+function addUtcDays(d: Date, days: number): Date {
+  const next = new Date(d);
+  next.setUTCDate(next.getUTCDate() + days);
+  return next;
+}
+
+function addUtcMonths(d: Date, months: number): Date {
+  return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + months, 1));
+}
+
+function minDate(...dates: Date[]): Date {
+  return new Date(Math.min(...dates.map((d) => d.getTime())));
+}
+
+function dayKey(d: Date): string {
+  return d.toISOString().slice(0, 10);
+}
+
+function monthKey(d: Date): string {
+  return d.toISOString().slice(0, 7);
+}
+
+function weekKey(monday: Date): string {
+  return `W${dayKey(monday)}`;
+}
+
+function buildCountDailySeries(
+  dates: Date[],
+  from: Date,
+  to: Date,
+): AdminSignupPoint[] {
+  const map = new Map<string, number>();
+  for (let cursor = new Date(from); cursor <= to; cursor = addUtcDays(cursor, 1)) {
+    map.set(dayKey(cursor), 0);
+  }
+  for (const at of dates) {
+    const key = dayKey(startOfUtcDay(at));
+    if (map.has(key)) map.set(key, (map.get(key) ?? 0) + 1);
+  }
+  return [...map.entries()].map(([key, count]) => ({
+    key,
+    label: key,
+    count,
+  }));
+}
+
+function buildCountWeeklySeries(
+  dates: Date[],
+  fromMonday: Date,
+  toMonday: Date,
+): AdminSignupPoint[] {
+  const map = new Map<string, { monday: Date; count: number }>();
+  for (
+    let cursor = new Date(fromMonday);
+    cursor <= toMonday;
+    cursor = addUtcDays(cursor, 7)
+  ) {
+    map.set(weekKey(cursor), { monday: new Date(cursor), count: 0 });
+  }
+  for (const at of dates) {
+    const monday = startOfUtcWeek(at);
+    const key = weekKey(monday);
+    const entry = map.get(key);
+    if (entry) entry.count += 1;
+  }
+  return [...map.entries()].map(([key, { monday, count }]) => ({
+    key,
+    label: `Sem. ${dayKey(monday)}`,
+    count,
+  }));
+}
+
+function buildCountMonthlySeries(
+  dates: Date[],
+  from: Date,
+  to: Date,
+): AdminSignupPoint[] {
+  const map = new Map<string, number>();
+  for (
+    let cursor = new Date(from);
+    cursor <= to;
+    cursor = addUtcMonths(cursor, 1)
+  ) {
+    map.set(monthKey(cursor), 0);
+  }
+  for (const at of dates) {
+    const key = monthKey(startOfUtcMonth(at));
+    if (map.has(key)) map.set(key, (map.get(key) ?? 0) + 1);
+  }
+  return [...map.entries()].map(([key, count]) => ({
+    key,
+    label: key,
+    count,
+  }));
 }

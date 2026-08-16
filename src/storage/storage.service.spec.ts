@@ -8,6 +8,7 @@ import {
   AUDIO_CONTENT_TYPE_M4A,
   AUDIO_CONTENT_TYPE_MP3,
   S3_CLIENT,
+  S3_KYC_CLIENT,
 } from './storage.constants';
 import { StorageService } from './storage.service';
 
@@ -74,6 +75,10 @@ describe('StorageService', () => {
           useValue: { send: s3Send },
         },
         {
+          provide: S3_KYC_CLIENT,
+          useValue: { send: s3Send },
+        },
+        {
           provide: ConfigService,
           useValue: {
             getOrThrow: jest.fn((key: string) => {
@@ -84,6 +89,7 @@ describe('StorageService', () => {
               if (key === 'CLOUDFLARE_R2_PUBLIC_BASE_URL') {
                 return 'https://cdn.himba.test';
               }
+              if (key === 'CLOUDFLARE_R2_KYC_BUCKET_NAME') return 'himba-kyc';
               if (key === 'SIGNED_URL_TTL_SECONDS') return 300;
               return def;
             }),
@@ -307,6 +313,7 @@ describe('StorageService', () => {
       providers: [
         StorageService,
         { provide: S3_CLIENT, useValue: { send: s3Send } },
+        { provide: S3_KYC_CLIENT, useValue: { send: s3Send } },
         {
           provide: ConfigService,
           useValue: {

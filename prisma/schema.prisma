@@ -21,11 +21,34 @@ enum UserStatus {
   BANNED
 }
 
-/** KYC Stripe Connect Express — upload / rôle ARTIST seulement si VERIFIED. */
+/** KYC Stripe Connect Express ou manuel — upload / rôle ARTIST seulement si VERIFIED. */
 enum ArtistKycStatus {
   PENDING
   RESTRICTED
   VERIFIED
+}
+
+/** Canal KYC artiste : diaspora Stripe vs Afrique manuel (docs R2). */
+enum ArtistKycMethod {
+  STRIPE
+  MANUAL
+}
+
+/** Pièces d’identité pour KYC manuel (bucket R2 privé himba-kyc). */
+enum ArtistKycDocType {
+  ID_FRONT
+  ID_BACK
+  SELFIE
+}
+
+enum PaymentProvider {
+  STRIPE
+  HUB2
+}
+
+enum PaymentCurrency {
+  EUR
+  XOF
 }
 
 enum NotificationType {
@@ -183,6 +206,11 @@ model Artist {
   /** Compte Stripe Connect Express (acct_…). */
   stripeAccountId String? @unique
   kycStatus       ArtistKycStatus @default(PENDING)
+  /** STRIPE (diaspora) ou MANUAL (UEMOA — revue admin). */
+  kycMethod       ArtistKycMethod?
+  kycRejectReason String?
+  /** Dossier manuel soumis — en attente de revue admin. */
+  manualKycSubmittedAt DateTime?
   chargesEnabled  Boolean @default(false)
   payoutsEnabled  Boolean @default(false)
   detailsSubmitted Boolean @default(false)
@@ -196,9 +224,28 @@ model Artist {
   tracks   Track[]
   follows  Follow[]
   ratings  Rating[]
+  kycDocuments ArtistKycDocument[]
 
   @@index([kycStatus])
+  @@index([kycMethod, kycStatus])
   @@map("artists")
+}
+
+/** Documents KYC manuel — objectKey dans bucket R2 privé (jamais d’URL publique). */
+model ArtistKycDocument {
+  id        String           @id @default(cuid())
+  artistId  String
+  docType   ArtistKycDocType
+  objectKey String
+  mimeType  String
+  createdAt DateTime         @default(now())
+  updatedAt DateTime         @updatedAt
+
+  artist Artist @relation(fields: [artistId], references: [id], onDelete: Cascade)
+
+  @@unique([artistId, docType])
+  @@index([artistId])
+  @@map("artist_kyc_documents")
 }
 
 model Album {
@@ -367,11 +414,16 @@ model Purchase {
   id                        String   @id @default(cuid())
   userId                    String
   trackId                   String
-  /** Montant payé en euros */
+  /** Montant payé (EUR Stripe ou XOF Hub2 selon currency). */
   amount                    Decimal  @db.Decimal(12, 2)
+  currency                  PaymentCurrency @default(EUR)
+  paymentProvider           PaymentProvider @default(STRIPE)
   platformCommissionPercent Int
+  /** Frais PSP snapshot (retirés de la part artiste). */
+  pspFeeAmount              Decimal  @default(0) @db.Decimal(12, 2)
   artistAmount              Decimal  @db.Decimal(12, 2)
   stripePaymentId           String?  @unique
+  hub2PaymentIntentId       String?  @unique
   createdAt                 DateTime @default(now())
 
   user  User  @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -386,11 +438,16 @@ model AlbumPurchase {
   id                        String   @id @default(cuid())
   userId                    String
   albumId                   String
-  /** Montant payé en euros */
+  /** Montant payé (EUR Stripe ou XOF Hub2 selon currency). */
   amount                    Decimal  @db.Decimal(12, 2)
+  currency                  PaymentCurrency @default(EUR)
+  paymentProvider           PaymentProvider @default(STRIPE)
   platformCommissionPercent Int
+  /** Frais PSP snapshot (retirés de la part artiste). */
+  pspFeeAmount              Decimal  @default(0) @db.Decimal(12, 2)
   artistAmount              Decimal  @db.Decimal(12, 2)
   stripePaymentId           String?  @unique
+  hub2PaymentIntentId       String?  @unique
   createdAt                 DateTime @default(now())
 
   user  User  @relation(fields: [userId], references: [id], onDelete: Cascade)

@@ -10,6 +10,7 @@ import { ConfigService } from '@nestjs/config';
 import Stripe from 'stripe';
 import {
   computeArtistShare,
+  eurosToXof,
   money,
   toStripeCents,
 } from '../common/money/money';
@@ -20,9 +21,20 @@ import {
   toPageResult,
   type PageResult,
 } from '../common/pagination/page.dto';
-import { Prisma } from '../generated/prisma/client';
+import {
+  PaymentCurrency,
+  PaymentProvider,
+  Prisma,
+} from '../generated/prisma/client';
 import { ArtistsService } from '../artists/artists.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { Hub2Client } from './hub2.client';
+import {
+  buildHub2PurchaseReference,
+  parseHub2PurchaseReference,
+  sumHub2Fees,
+} from './hub2.utils';
+import type { Hub2AttemptPaymentDto, Hub2AuthenticateDto } from './dto/hub2-payment.dto';
 
 type PaymentKind = 'track' | 'album';
 
@@ -61,10 +73,13 @@ export class PaymentsService {
   private readonly stripe: Stripe;
   private readonly webhookSecret: string;
   private readonly commissionPercent: number;
+  private readonly hub2XofPerEur: number;
+  private readonly hub2FeePercent: number;
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly configService: ConfigService,
+    private readonly hub2: Hub2Client,
     @Inject(forwardRef(() => ArtistsService))
     private readonly artistsService: ArtistsService,
   ) {
@@ -78,6 +93,12 @@ export class PaymentsService {
         'PLATFORM_COMMISSION_PERCENT',
         0,
       ),
+    );
+    this.hub2XofPerEur = Number(
+      this.configService.get<string | number>('HUB2_XOF_PER_EUR', 656),
+    );
+    this.hub2FeePercent = Number(
+      this.configService.get<string | number>('HUB2_FEE_PERCENT', 2),
     );
   }
 
@@ -315,20 +336,20 @@ export class PaymentsService {
 
     switch (kind) {
       case 'album':
-        await this.confirmAlbumPurchase(
+        await this.confirmAlbumPurchase({
           userId,
-          intent.metadata?.albumId,
+          albumId: intent.metadata?.albumId,
           amount,
-          intent.id,
-        );
+          stripePaymentId: intent.id,
+        });
         return;
       case 'track':
-        await this.confirmTrackPurchase(
+        await this.confirmTrackPurchase({
           userId,
-          intent.metadata?.trackId,
+          trackId: intent.metadata?.trackId,
           amount,
-          intent.id,
-        );
+          stripePaymentId: intent.id,
+        });
         return;
       default: {
         const _exhaustive: never = kind;
@@ -337,21 +358,45 @@ export class PaymentsService {
     }
   }
 
-  private async confirmTrackPurchase(
-    userId: string,
-    trackId: string | undefined,
-    amount: Prisma.Decimal,
-    stripePaymentId: string,
-  ): Promise<void> {
+  private async confirmTrackPurchase(params: {
+    userId: string;
+    trackId: string | undefined;
+    amount: Prisma.Decimal;
+    stripePaymentId?: string;
+    hub2PaymentIntentId?: string;
+    currency?: PaymentCurrency;
+    paymentProvider?: PaymentProvider;
+    pspFeeAmount?: Prisma.Decimal | number;
+  }): Promise<void> {
+    const {
+      userId,
+      trackId,
+      amount,
+      stripePaymentId,
+      hub2PaymentIntentId,
+      currency = PaymentCurrency.EUR,
+      paymentProvider = PaymentProvider.STRIPE,
+      pspFeeAmount = 0,
+    } = params;
     if (!trackId) {
       throw new BadRequestException('Metadata PaymentIntent incomplète');
     }
 
-    const byStripe = await this.prisma.purchase.findUnique({
-      where: { stripePaymentId },
-    });
-    if (byStripe) {
-      return;
+    if (stripePaymentId) {
+      const byStripe = await this.prisma.purchase.findUnique({
+        where: { stripePaymentId },
+      });
+      if (byStripe) {
+        return;
+      }
+    }
+    if (hub2PaymentIntentId) {
+      const byHub2 = await this.prisma.purchase.findUnique({
+        where: { hub2PaymentIntentId },
+      });
+      if (byHub2) {
+        return;
+      }
     }
 
     const alreadyOwned = await this.prisma.purchase.findUnique({
@@ -361,35 +406,67 @@ export class PaymentsService {
       return;
     }
 
-    const share = computeArtistShare(amount, this.commissionPercent);
+    const share = computeArtistShare(
+      amount,
+      this.commissionPercent,
+      pspFeeAmount,
+    );
 
     await this.prisma.purchase.create({
       data: {
         userId,
         trackId,
         amount,
+        currency,
+        paymentProvider,
         platformCommissionPercent: share.platformCommissionPercent,
+        pspFeeAmount: share.pspFeeAmount,
         artistAmount: share.artistAmount,
-        stripePaymentId,
+        stripePaymentId: stripePaymentId ?? null,
+        hub2PaymentIntentId: hub2PaymentIntentId ?? null,
       },
     });
   }
 
-  private async confirmAlbumPurchase(
-    userId: string,
-    albumId: string | undefined,
-    amount: Prisma.Decimal,
-    stripePaymentId: string,
-  ): Promise<void> {
+  private async confirmAlbumPurchase(params: {
+    userId: string;
+    albumId: string | undefined;
+    amount: Prisma.Decimal;
+    stripePaymentId?: string;
+    hub2PaymentIntentId?: string;
+    currency?: PaymentCurrency;
+    paymentProvider?: PaymentProvider;
+    pspFeeAmount?: Prisma.Decimal | number;
+  }): Promise<void> {
+    const {
+      userId,
+      albumId,
+      amount,
+      stripePaymentId,
+      hub2PaymentIntentId,
+      currency = PaymentCurrency.EUR,
+      paymentProvider = PaymentProvider.STRIPE,
+      pspFeeAmount = 0,
+    } = params;
     if (!albumId) {
       throw new BadRequestException('Metadata PaymentIntent incomplète');
     }
 
-    const byStripe = await this.prisma.albumPurchase.findUnique({
-      where: { stripePaymentId },
-    });
-    if (byStripe) {
-      return;
+    if (stripePaymentId) {
+      const byStripe = await this.prisma.albumPurchase.findUnique({
+        where: { stripePaymentId },
+      });
+      if (byStripe) {
+        return;
+      }
+    }
+    if (hub2PaymentIntentId) {
+      const byHub2 = await this.prisma.albumPurchase.findUnique({
+        where: { hub2PaymentIntentId },
+      });
+      if (byHub2) {
+        return;
+      }
     }
 
     const alreadyOwned = await this.prisma.albumPurchase.findUnique({
@@ -399,16 +476,24 @@ export class PaymentsService {
       return;
     }
 
-    const share = computeArtistShare(amount, this.commissionPercent);
+    const share = computeArtistShare(
+      amount,
+      this.commissionPercent,
+      pspFeeAmount,
+    );
 
     await this.prisma.albumPurchase.create({
       data: {
         userId,
         albumId,
         amount,
+        currency,
+        paymentProvider,
         platformCommissionPercent: share.platformCommissionPercent,
+        pspFeeAmount: share.pspFeeAmount,
         artistAmount: share.artistAmount,
-        stripePaymentId,
+        stripePaymentId: stripePaymentId ?? null,
+        hub2PaymentIntentId: hub2PaymentIntentId ?? null,
       },
     });
   }
@@ -422,6 +507,204 @@ export class PaymentsService {
       platformCommissionPercent: share.platformCommissionPercent,
       artistAmount: share.artistAmount.toFixed(2),
     };
+  }
+
+  /**
+   * Intent Hub2 Mobile Money (XOF) — conversion depuis le prix catalogue EUR.
+   * Retourne id + token pour tentative paiement (client ou proxy API).
+   */
+  async createTrackHub2Intent(userId: string, trackId: string) {
+    const track = await this.prisma.track.findUnique({ where: { id: trackId } });
+    if (!track) {
+      throw new NotFoundException('Titre introuvable');
+    }
+    if (track.price === null) {
+      throw new BadRequestException('Titre gratuit — pas de paiement');
+    }
+    const existing = await this.prisma.purchase.findUnique({
+      where: { userId_trackId: { userId, trackId } },
+    });
+    if (existing) {
+      throw new ConflictException('Titre déjà acheté');
+    }
+
+    const amountEur = money(track.price);
+    const amountXof = eurosToXof(amountEur, this.hub2XofPerEur);
+    const purchaseReference = buildHub2PurchaseReference({
+      kind: 'track',
+      entityId: trackId,
+      userId,
+    });
+
+    const intent = await this.hub2.createPaymentIntent({
+      amountXof: amountXof.toNumber(),
+      customerReference: userId,
+      purchaseReference,
+    });
+
+    const estimatedPspFee = amountXof
+      .mul(this.hub2FeePercent)
+      .div(100)
+      .toDecimalPlaces(0, Prisma.Decimal.ROUND_HALF_UP);
+
+    return {
+      provider: 'hub2' as const,
+      intentId: intent.id,
+      token: intent.token,
+      amount: amountXof.toFixed(0),
+      amountEur: amountEur.toFixed(2),
+      currency: 'XOF' as const,
+      estimatedPspFee: estimatedPspFee.toFixed(0),
+      kind: 'track' as const,
+    };
+  }
+
+  async createAlbumHub2Intent(userId: string, albumId: string) {
+    const album = await this.prisma.album.findUnique({ where: { id: albumId } });
+    if (!album) {
+      throw new NotFoundException('Album introuvable');
+    }
+    if (album.price === null) {
+      throw new BadRequestException(
+        'Album non vendu en bundle — achetez les titres à l’unité',
+      );
+    }
+    const existing = await this.prisma.albumPurchase.findUnique({
+      where: { userId_albumId: { userId, albumId } },
+    });
+    if (existing) {
+      throw new ConflictException('Album déjà acheté');
+    }
+
+    const amountEur = money(album.price);
+    const amountXof = eurosToXof(amountEur, this.hub2XofPerEur);
+    const purchaseReference = buildHub2PurchaseReference({
+      kind: 'album',
+      entityId: albumId,
+      userId,
+    });
+
+    const intent = await this.hub2.createPaymentIntent({
+      amountXof: amountXof.toNumber(),
+      customerReference: userId,
+      purchaseReference,
+    });
+
+    const estimatedPspFee = amountXof
+      .mul(this.hub2FeePercent)
+      .div(100)
+      .toDecimalPlaces(0, Prisma.Decimal.ROUND_HALF_UP);
+
+    return {
+      provider: 'hub2' as const,
+      intentId: intent.id,
+      token: intent.token,
+      amount: amountXof.toFixed(0),
+      amountEur: amountEur.toFixed(2),
+      currency: 'XOF' as const,
+      estimatedPspFee: estimatedPspFee.toFixed(0),
+      kind: 'album' as const,
+    };
+  }
+
+  attemptHub2Payment(intentId: string, dto: Hub2AttemptPaymentDto) {
+    return this.hub2.attemptMobileMoneyPayment({
+      intentId,
+      token: dto.token,
+      country: dto.country,
+      provider: dto.provider,
+      msisdn: dto.msisdn,
+      otp: dto.otp,
+    });
+  }
+
+  authenticateHub2Payment(intentId: string, dto: Hub2AuthenticateDto) {
+    return this.hub2.authenticatePayment({
+      intentId,
+      token: dto.token,
+      confirmationCode: dto.confirmationCode,
+    });
+  }
+
+  /**
+   * Webhook Hub2 — confirme l’achat sur payment_intent.succeeded.
+   * 1. Vérifier signature HMAC
+   * 2. Parser purchaseReference
+   * 3. Snapshot frais PSP + commission → Purchase idempotent
+   */
+  async handleHub2Webhook(
+    rawBody: Buffer,
+    signatureHeader: string,
+  ): Promise<void> {
+    const raw = rawBody.toString('utf8');
+    this.hub2.verifyWebhookSignature(raw, signatureHeader);
+
+    const event = JSON.parse(raw) as {
+      type?: string;
+      data?: {
+        id?: string;
+        status?: string;
+        amount?: number;
+        purchaseReference?: string;
+        customerReference?: string;
+        payments?: Array<{ fees?: Array<{ amount?: number }> }>;
+        fees?: Array<{ amount?: number }>;
+      };
+    };
+
+    if (event.type !== 'payment_intent.succeeded') {
+      return;
+    }
+
+    const data = event.data;
+    if (!data?.id || !data.purchaseReference || data.amount == null) {
+      throw new BadRequestException('Payload Hub2 incomplet');
+    }
+
+    const parsed = parseHub2PurchaseReference(data.purchaseReference);
+    const amount = money(data.amount);
+    const feeFromPayments = (data.payments ?? []).reduce(
+      (acc, p) => acc + sumHub2Fees(p.fees),
+      0,
+    );
+    const pspFee =
+      feeFromPayments > 0
+        ? feeFromPayments
+        : sumHub2Fees(data.fees) ||
+          amount
+            .mul(this.hub2FeePercent)
+            .div(100)
+            .toDecimalPlaces(0, Prisma.Decimal.ROUND_HALF_UP)
+            .toNumber();
+
+    switch (parsed.kind) {
+      case 'track':
+        await this.confirmTrackPurchase({
+          userId: parsed.userId,
+          trackId: parsed.entityId,
+          amount,
+          hub2PaymentIntentId: data.id,
+          currency: PaymentCurrency.XOF,
+          paymentProvider: PaymentProvider.HUB2,
+          pspFeeAmount: pspFee,
+        });
+        return;
+      case 'album':
+        await this.confirmAlbumPurchase({
+          userId: parsed.userId,
+          albumId: parsed.entityId,
+          amount,
+          hub2PaymentIntentId: data.id,
+          currency: PaymentCurrency.XOF,
+          paymentProvider: PaymentProvider.HUB2,
+          pspFeeAmount: pspFee,
+        });
+        return;
+      default: {
+        const _exhaustive: never = parsed.kind;
+        throw new BadRequestException(`Kind Hub2 inconnu: ${_exhaustive}`);
+      }
+    }
   }
 
   /**

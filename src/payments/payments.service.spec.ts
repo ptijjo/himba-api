@@ -12,12 +12,20 @@ import {
   MockPrismaService,
 } from '../test/mocks/prisma.mock';
 import { PaymentsService } from './payments.service';
+import { Hub2Client } from './hub2.client';
 
 describe('PaymentsService', () => {
   let service: PaymentsService;
   let prisma: MockPrismaService;
   let paymentIntentsCreate: jest.Mock;
   let constructEvent: jest.Mock;
+  let hub2: {
+    createPaymentIntent: jest.Mock;
+    attemptMobileMoneyPayment: jest.Mock;
+    authenticatePayment: jest.Mock;
+    verifyWebhookSignature: jest.Mock;
+    isConfigured: jest.Mock;
+  };
   let artistsService: {
     syncStripeAccount: jest.Mock;
     syncStripeAccountById: jest.Mock;
@@ -28,6 +36,13 @@ describe('PaymentsService', () => {
     prisma = createMockPrismaService();
     paymentIntentsCreate = jest.fn();
     constructEvent = jest.fn();
+    hub2 = {
+      createPaymentIntent: jest.fn(),
+      attemptMobileMoneyPayment: jest.fn(),
+      authenticatePayment: jest.fn(),
+      verifyWebhookSignature: jest.fn(),
+      isConfigured: jest.fn().mockReturnValue(true),
+    };
     artistsService = {
       syncStripeAccount: jest.fn(),
       syncStripeAccountById: jest.fn(),
@@ -42,8 +57,11 @@ describe('PaymentsService', () => {
           PLATFORM_COMMISSION_PERCENT: 10,
           STRIPE_SECRET_KEY: 'sk_test_x',
           STRIPE_WEBHOOK_SECRET: 'whsec_x',
+          HUB2_XOF_PER_EUR: 656,
+          HUB2_FEE_PERCENT: 2,
         }),
         { provide: ArtistsService, useValue: artistsService },
+        { provide: Hub2Client, useValue: hub2 },
       ],
     }).compile();
 
@@ -209,6 +227,7 @@ describe('PaymentsService', () => {
           STRIPE_WEBHOOK_SECRET: '',
         }),
         { provide: ArtistsService, useValue: artistsService },
+        { provide: Hub2Client, useValue: hub2 },
       ],
     }).compile();
     const bare = module.get(PaymentsService);
@@ -446,6 +465,60 @@ describe('PaymentsService', () => {
           },
         },
       ],
+    });
+  });
+
+  it('crée un intent Hub2 en XOF', async () => {
+    prisma.track.findUnique.mockResolvedValue({ id: 't1', price: 1.5 });
+    prisma.purchase.findUnique.mockResolvedValue(null);
+    hub2.createPaymentIntent.mockResolvedValue({
+      id: 'pi_hub',
+      token: 'jwt.token.here',
+      amount: 984,
+      currency: 'XOF',
+      status: 'payment_required',
+      purchaseReference: 't.t1.u1',
+      customerReference: 'u1',
+    });
+
+    await expect(service.createTrackHub2Intent('u1', 't1')).resolves.toEqual({
+      provider: 'hub2',
+      intentId: 'pi_hub',
+      token: 'jwt.token.here',
+      amount: '984',
+      amountEur: '1.50',
+      currency: 'XOF',
+      estimatedPspFee: '20',
+      kind: 'track',
+    });
+  });
+
+  it('webhook Hub2 crée Purchase XOF avec frais PSP', async () => {
+    const payload = JSON.stringify({
+      type: 'payment_intent.succeeded',
+      data: {
+        id: 'pi_hub',
+        amount: 1000,
+        purchaseReference: 't.trk1.usr1',
+        customerReference: 'usr1',
+        payments: [{ fees: [{ amount: 20 }] }],
+      },
+    });
+    prisma.purchase.findUnique.mockResolvedValue(null);
+    prisma.purchase.create.mockResolvedValue({ id: 'p1' });
+
+    await service.handleHub2Webhook(Buffer.from(payload), 's1=abc');
+
+    expect(hub2.verifyWebhookSignature).toHaveBeenCalled();
+    expect(prisma.purchase.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        userId: 'usr1',
+        trackId: 'trk1',
+        hub2PaymentIntentId: 'pi_hub',
+        paymentProvider: 'HUB2',
+        currency: 'XOF',
+        platformCommissionPercent: 10,
+      }),
     });
   });
 });

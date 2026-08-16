@@ -42,6 +42,9 @@ describe('ArtistsService', () => {
     coverUrl: null,
     stripeAccountId: null as string | null,
     kycStatus: ArtistKycStatus.PENDING,
+    kycMethod: null as null,
+    kycRejectReason: null as null,
+    manualKycSubmittedAt: null as null,
     chargesEnabled: false,
     payoutsEnabled: false,
     detailsSubmitted: false,
@@ -369,6 +372,69 @@ describe('ArtistsService', () => {
     await expect(service.findByUserId('u1')).resolves.toMatchObject({
       id: 'a1',
       avatarUrl: null,
+    });
+  });
+
+  it('uploadKycDocument + submitManualKyc + approveManualKyc', async () => {
+    const manualArtist = {
+      ...artist,
+      kycMethod: 'MANUAL' as const,
+      manualKycSubmittedAt: new Date(),
+    };
+    prisma.artist.findUnique.mockImplementation(async (args: { where?: { userId?: string; id?: string }; include?: unknown }) => {
+      if (args?.where?.id === 'a1') {
+        return manualArtist;
+      }
+      if (args?.include) {
+        return { ...manualArtist, user: { avatarUrl: null } };
+      }
+      return { ...artist, kycMethod: 'MANUAL' };
+    });
+    prisma.artistKycDocument.findUnique.mockResolvedValue(null);
+    prisma.artistKycDocument.upsert.mockResolvedValue({});
+    prisma.artist.update.mockResolvedValue({});
+    prisma.artistKycDocument.findMany.mockResolvedValue([
+      { docType: 'ID_FRONT' },
+      { docType: 'SELFIE' },
+    ]);
+    prisma.user.findUnique.mockResolvedValue({
+      id: 'u1',
+      role: UserRole.LISTENER,
+    });
+
+    await expect(
+      service.uploadKycDocument('u1', 'ID_FRONT' as never, {
+        buffer: Buffer.from('x'),
+        mimetype: 'image/jpeg',
+        size: 10,
+      } as Express.Multer.File),
+    ).resolves.toEqual({ docType: 'ID_FRONT', uploaded: true });
+
+    await expect(service.submitManualKyc('u1')).resolves.toMatchObject({
+      id: 'a1',
+    });
+
+    await service.approveManualKyc('a1');
+    expect(prisma.user.update).toHaveBeenCalledWith({
+      where: { id: 'u1' },
+      data: { role: UserRole.ARTIST },
+    });
+  });
+
+  it('rejectManualKyc met RESTRICTED', async () => {
+    prisma.artist.findUnique.mockResolvedValue({
+      ...artist,
+      kycMethod: 'MANUAL',
+      manualKycSubmittedAt: new Date(),
+    });
+    prisma.artist.update.mockResolvedValue({});
+    await service.rejectManualKyc('a1', 'Pièce illisible');
+    expect(prisma.artist.update).toHaveBeenCalledWith({
+      where: { id: 'a1' },
+      data: expect.objectContaining({
+        kycStatus: ArtistKycStatus.RESTRICTED,
+        kycRejectReason: 'Pièce illisible',
+      }),
     });
   });
 });

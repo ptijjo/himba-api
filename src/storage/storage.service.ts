@@ -2,6 +2,7 @@ import { BadRequestException, Inject, Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
   PutObjectCommand,
+  DeleteObjectCommand,
   S3Client,
   GetObjectCommand,
 } from '@aws-sdk/client-s3';
@@ -11,12 +12,16 @@ import sharp from 'sharp';
 import {
   ALLOWED_AUDIO_MIME,
   ALLOWED_IMAGE_MIME,
+  ALLOWED_KYC_DOC_MIME,
   AUDIO_CONTENT_TYPE_AAC,
   AUDIO_CONTENT_TYPE_M4A,
   AUDIO_CONTENT_TYPE_MP3,
+  KYC_SIGNED_URL_TTL_SECONDS,
   MAX_AUDIO_BYTES,
   MAX_IMAGE_BYTES,
+  MAX_KYC_DOC_BYTES,
   S3_CLIENT,
+  S3_KYC_CLIENT,
 } from './storage.constants';
 
 export type UploadImageKind = 'cover' | 'avatar';
@@ -26,16 +31,22 @@ type AudioKind = 'm4a' | 'aac' | 'mp3';
 @Injectable()
 export class StorageService {
   private readonly bucket: string;
+  private readonly kycBucket: string;
   private readonly publicBaseUrl: string;
   private readonly signedUrlTtlSeconds: number;
 
   constructor(
     @Inject(S3_CLIENT) private readonly s3: S3Client,
+    @Inject(S3_KYC_CLIENT) private readonly s3Kyc: S3Client,
     private readonly configService: ConfigService,
   ) {
     this.bucket = this.configService.getOrThrow<string>(
       'CLOUDFLARE_R2_BUCKET_NAME',
     );
+    // Bucket privé KYC (EU) — fallback = bucket médias seulement en test local
+    this.kycBucket =
+      this.configService.get<string>('CLOUDFLARE_R2_KYC_BUCKET_NAME') ??
+      this.bucket;
     this.publicBaseUrl = (
       this.configService.get<string>('CLOUDFLARE_R2_PUBLIC_BASE_URL') ?? ''
     ).replace(/\/$/, '');
@@ -158,6 +169,84 @@ export class StorageService {
     return getSignedUrl(this.s3, command, {
       expiresIn: ttlSeconds ?? this.signedUrlTtlSeconds,
     });
+  }
+
+  /**
+   * Upload pièce d’identité KYC — bucket privé, jamais d’URL publique.
+   * 1. Valider MIME + taille
+   * 2. PutObject dans CLOUDFLARE_R2_KYC_BUCKET_NAME
+   * 3. Retourner objectKey uniquement
+   */
+  async uploadKycDocument(
+    file: Express.Multer.File,
+    artistId: string,
+    docType: string,
+  ): Promise<{ objectKey: string; mimeType: string }> {
+    this.assertKycDoc(file);
+    const ext = this.kycExtension(file.mimetype);
+    const objectKey = `kyc/${artistId}/${docType}/${randomUUID()}.${ext}`;
+    await this.s3Kyc.send(
+      new PutObjectCommand({
+        Bucket: this.kycBucket,
+        Key: objectKey,
+        Body: file.buffer,
+        ContentType: file.mimetype,
+        CacheControl: 'private, no-store',
+      }),
+    );
+    return { objectKey, mimeType: file.mimetype };
+  }
+
+  /** URL signée courte pour revue admin (TTL 120 s par défaut). */
+  async getKycSignedUrl(
+    objectKey: string,
+    ttlSeconds: number = KYC_SIGNED_URL_TTL_SECONDS,
+  ): Promise<string> {
+    const command = new GetObjectCommand({
+      Bucket: this.kycBucket,
+      Key: objectKey,
+    });
+    return getSignedUrl(this.s3Kyc, command, { expiresIn: ttlSeconds });
+  }
+
+  async deleteKycObject(objectKey: string): Promise<void> {
+    await this.s3Kyc.send(
+      new DeleteObjectCommand({
+        Bucket: this.kycBucket,
+        Key: objectKey,
+      }),
+    );
+  }
+
+  private assertKycDoc(file: Express.Multer.File): void {
+    if (!file?.buffer?.length) {
+      throw new BadRequestException('Document d’identité requis');
+    }
+    if (file.size > MAX_KYC_DOC_BYTES) {
+      throw new BadRequestException('Document trop volumineux (max 10 Mo)');
+    }
+    if (
+      !ALLOWED_KYC_DOC_MIME.includes(
+        file.mimetype as (typeof ALLOWED_KYC_DOC_MIME)[number],
+      )
+    ) {
+      throw new BadRequestException(
+        'Format non supporté (jpeg, png ou pdf)',
+      );
+    }
+  }
+
+  private kycExtension(mimeType: string): string {
+    switch (mimeType) {
+      case 'image/jpeg':
+        return 'jpg';
+      case 'image/png':
+        return 'png';
+      case 'application/pdf':
+        return 'pdf';
+      default:
+        return 'bin';
+    }
   }
 
   /**

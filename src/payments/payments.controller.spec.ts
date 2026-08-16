@@ -11,7 +11,12 @@ describe('PaymentsController', () => {
   let paymentsService: {
     createTrackPaymentIntent: jest.Mock;
     createAlbumPaymentIntent: jest.Mock;
+    createTrackHub2Intent: jest.Mock;
+    createAlbumHub2Intent: jest.Mock;
+    attemptHub2Payment: jest.Mock;
+    authenticateHub2Payment: jest.Mock;
     handleWebhook: jest.Mock;
+    handleHub2Webhook: jest.Mock;
     listPurchasesForUser: jest.Mock;
   };
 
@@ -19,7 +24,12 @@ describe('PaymentsController', () => {
     paymentsService = {
       createTrackPaymentIntent: jest.fn(),
       createAlbumPaymentIntent: jest.fn(),
+      createTrackHub2Intent: jest.fn(),
+      createAlbumHub2Intent: jest.fn(),
+      attemptHub2Payment: jest.fn(),
+      authenticateHub2Payment: jest.fn(),
       handleWebhook: jest.fn(),
+      handleHub2Webhook: jest.fn(),
       listPurchasesForUser: jest.fn(),
     };
     const module: TestingModule = await Test.createTestingModule({
@@ -53,6 +63,24 @@ describe('PaymentsController', () => {
       'user-1',
       'alb-1',
     );
+  });
+
+  it('createHub2TrackIntent délègue', async () => {
+    await controller.createHub2TrackIntent(mockAuthenticatedUser(), 't1');
+    expect(paymentsService.createTrackHub2Intent).toHaveBeenCalledWith(
+      'user-1',
+      't1',
+    );
+  });
+
+  it('hub2Webhook délègue', async () => {
+    paymentsService.handleHub2Webhook.mockResolvedValue(undefined);
+    await expect(
+      controller.hub2Webhook(
+        { rawBody: Buffer.from('{}') } as never,
+        's1=x',
+      ),
+    ).resolves.toEqual({ received: true });
   });
 
   it('webhook avec raw body délègue', async () => {
