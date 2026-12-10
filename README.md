@@ -1,98 +1,88 @@
-<p align="center">
-  <a href="http://nestjs.com/" target="blank"><img src="https://nestjs.com/img/logo-small.svg" width="120" alt="Nest Logo" /></a>
-</p>
+# Himba — API de streaming musical
 
-[circleci-image]: https://img.shields.io/circleci/build/github/nestjs/nest/master?token=abc123def456
-[circleci-url]: https://circleci.com/gh/nestjs/nest
+**Documentation de passation technique — 10 décembre 2026**  
+**Dépôt :** https://github.com/ptijjo/himba-api  
+**Branche étudiée :** `main` — commit `1adae076455b93a7a60bfd86cf2f2547d877d120`  
+**Périmètre :** API backend uniquement. L'application mobile se trouve dans un dépôt distinct et n'a pas encore été auditée.
 
-  <p align="center">A progressive <a href="http://nodejs.org" target="_blank">Node.js</a> framework for building efficient and scalable server-side applications.</p>
-    <p align="center">
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/v/@nestjs/core.svg" alt="NPM Version" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/l/@nestjs/core.svg" alt="Package License" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/dm/@nestjs/common.svg" alt="NPM Downloads" /></a>
-<a href="https://circleci.com/gh/nestjs/nest" target="_blank"><img src="https://img.shields.io/circleci/build/github/nestjs/nest/master" alt="CircleCI" /></a>
-<a href="https://discord.gg/G7Qnnhy" target="_blank"><img src="https://img.shields.io/badge/discord-online-brightgreen.svg" alt="Discord"/></a>
-<a href="https://opencollective.com/nest#backer" target="_blank"><img src="https://opencollective.com/nest/backers/badge.svg" alt="Backers on Open Collective" /></a>
-<a href="https://opencollective.com/nest#sponsor" target="_blank"><img src="https://opencollective.com/nest/sponsors/badge.svg" alt="Sponsors on Open Collective" /></a>
-  <a href="https://paypal.me/kamilmysliwiec" target="_blank"><img src="https://img.shields.io/badge/Donate-PayPal-ff3f59.svg" alt="Donate us"/></a>
-    <a href="https://opencollective.com/nest#sponsor"  target="_blank"><img src="https://img.shields.io/badge/Support%20us-Open%20Collective-41B883.svg" alt="Support us"></a>
-  <a href="https://twitter.com/nestframework" target="_blank"><img src="https://img.shields.io/twitter/follow/nestframework.svg?style=social&label=Follow" alt="Follow us on Twitter"></a>
-</p>
-  <!--[![Backers on Open Collective](https://opencollective.com/nest/backers/badge.svg)](https://opencollective.com/nest#backer)
-  [![Sponsors on Open Collective](https://opencollective.com/nest/sponsors/badge.svg)](https://opencollective.com/nest#sponsor)-->
+## Présentation
 
-## Description
+Himba est une plateforme de streaming et de vente de musique. L'API gère notamment les comptes auditeurs et artistes, les publications de titres et d'albums, la bibliothèque personnelle, les favoris et playlists, les lectures et recommandations, les achats, les notifications, le signalement et la modération. L'accès artiste est associé à un parcours de vérification d'identité (Stripe Connect ou manuel). Les paiements utilisent Stripe et Hub2 (Mobile Money).
 
-[Nest](https://github.com/nestjs/nest) framework TypeScript starter repository.
+> Les fonctionnalités décrites correspondent aux modules/contrôleurs présents dans le code ; elles ne sont **pas** toutes garanties fonctionnellement en production. La validation métier, les intégrations externes et les tests en environnement réel sont à effectuer pendant la passation.
 
-## Project setup
+## Stack identifiée
 
-```bash
-$ npm install
+| Couche | Technologie |
+|---|---|
+| Serveur | Node.js, TypeScript, NestJS 11 |
+| Base de données | PostgreSQL, Prisma 7.9 et adaptateur `@prisma/adapter-pg` |
+| Sessions et données temporaires | Redis (`ioredis`) |
+| Authentification | JWT access/refresh, Bearer Token, Passport, bcrypt |
+| Fichiers audio/images/KYC | Cloudflare R2 via API S3 ; traitement d'images Sharp |
+| Paiements | Stripe et Hub2 |
+| E-mails transactionnels | Mailjet REST v3.1 |
+| Notifications mobiles | Jetons appareil et API Expo Push |
+| Documentation API | Swagger en environnement non-production |
+| Tests | Jest / ts-jest / Supertest ; objectif de couverture 80 % configuré |
+| Déploiement | Dockerfile multi-stage, compatible hébergement Docker/Coolify |
+
+## Démarrage rapide (environnement de développement neuf)
+
+Prérequis : **Node.js 22** et npm, Docker avec Docker Compose, une connexion réseau pour installer les paquets. Les médias, paiements et e-mails nécessitent des comptes tiers si l'on souhaite les tester.
+
+```powershell
+# Windows PowerShell
+ git clone https://github.com/ptijjo/himba-api.git
+ cd himba-api
+ Copy-Item .env.example .env
+ docker compose -f docker-compose.dev.yml up -d
+ npm ci
+ npx prisma generate
+ npx prisma migrate dev
+ npm run prisma:seed
+ npm run start:dev
 ```
 
-## Compile and run the project
+**Avant `prisma:seed`**, remplacer les secrets JWT et `SEEDER_PASSWORD` dans `.env`. Le seeder modifie un compte admin déjà existant portant le même e-mail ; n'utilisez jamais le seeder sur une base partagée sans en mesurer l'impact. Pour une première installation, `npm run prisma:seed` est facultatif si aucun compte administrateur n'est requis immédiatement. Les opérations multimédias échoueront tant que Cloudflare R2 n'aura pas été configuré ; certains modules imposent une configuration R2 au démarrage (voir guide d'installation).
+
+En fonctionnement local :
+- API : `http://localhost:8989`
+- Vérification de vie : `GET http://localhost:8989/health`
+- Swagger : `http://localhost:8989/docs` (uniquement hors production)
+
+La configuration d'exemple `.env.example` et `docker-compose.dev.yml` fournie avec ce pack est une **proposition de développement**, à adapter puis vérifier ; elle ne figure pas dans le dépôt étudié.
+
+## Parcours de lecture
+
+1. [INSTALLATION](docs/INSTALLATION.md) — poste de développement et première connexion.
+2. [ARCHITECTURE](docs/ARCHITECTURE.md) — découpage Nest et services externes.
+3. [ENVIRONMENT](docs/ENVIRONMENT.md) — inventaire des variables sans divulguer de secrets.
+4. [DATABASE](docs/DATABASE.md) — Prisma, migrations et seeders.
+5. [API](docs/API.md) — familles de routes pour le mobile et l'administration.
+6. [SECURITY](docs/SECURITY.md) — authentification, rôles, secrets, données sensibles.
+7. [DEPLOYMENT](docs/DEPLOYMENT.md) — conteneurisation et checklist de mise en production.
+8. [INTEGRATION_MOBILE](docs/INTEGRATION_MOBILE.md) — contrat à rapprocher du dépôt mobile.
+9. [HANDOVER](docs/HANDOVER.md) — risques, questions ouvertes et recette de reprise.
+
+## Scripts du projet
 
 ```bash
-# development
-$ npm run start
-
-# watch mode
-$ npm run start:dev
-
-# production mode
-$ npm run start:prod
+npm ci
+npm run start:dev
+npm run build
+npm run start:prod
+npm test
+npm run test:cov
+npm run test:e2e
+npx prisma generate
+npm run prisma:migrate
+npm run prisma:seed
+npm run prisma:studio
 ```
 
-## Run tests
+`npm run prisma:migrate` exécute `prisma migrate dev` (développement). Pour un déploiement non interactif, utiliser `npx prisma migrate deploy` après sauvegarde de la base.
 
-```bash
-# unit tests
-$ npm run test
+## Important pour le successeur
 
-# e2e tests
-$ npm run test:e2e
-
-# test coverage
-$ npm run test:cov
-```
-
-## Deployment
-
-When you're ready to deploy your NestJS application to production, there are some key steps you can take to ensure it runs as efficiently as possible. Check out the [deployment documentation](https://docs.nestjs.com/deployment) for more information.
-
-If you are looking for a cloud-based platform to deploy your NestJS application, check out [Mau](https://mau.nestjs.com), our official platform for deploying NestJS applications on AWS. Mau makes deployment straightforward and fast, requiring just a few simple steps:
-
-```bash
-$ npm install -g @nestjs/mau
-$ mau deploy
-```
-
-With Mau, you can deploy your application in just a few clicks, allowing you to focus on building features rather than managing infrastructure.
-
-## Resources
-
-Check out a few resources that may come in handy when working with NestJS:
-
-- Visit the [NestJS Documentation](https://docs.nestjs.com) to learn more about the framework.
-- For questions and support, please visit our [Discord channel](https://discord.gg/G7Qnnhy).
-- To dive deeper and get more hands-on experience, check out our official video [courses](https://courses.nestjs.com/).
-- Deploy your application to AWS with the help of [NestJS Mau](https://mau.nestjs.com) in just a few clicks.
-- Visualize your application graph and interact with the NestJS application in real-time using [NestJS Devtools](https://devtools.nestjs.com).
-- Need help with your project (part-time to full-time)? Check out our official [enterprise support](https://enterprise.nestjs.com).
-- To stay in the loop and get updates, follow us on [X](https://x.com/nestframework) and [LinkedIn](https://linkedin.com/company/nestjs).
-- Looking for a job, or have a job to offer? Check out our official [Jobs board](https://jobs.nestjs.com).
-
-## Support
-
-Nest is an MIT-licensed open source project. It can grow thanks to the sponsors and support by the amazing backers. If you'd like to join them, please [read more here](https://docs.nestjs.com/support).
-
-## Stay in touch
-
-- Author - [Kamil Myśliwiec](https://twitter.com/kammysliwiec)
-- Website - [https://nestjs.com](https://nestjs.com/)
-- Twitter - [@nestframework](https://twitter.com/nestframework)
-
-## License
-
-Nest is [MIT licensed](https://github.com/nestjs/nest/blob/master/LICENSE).
+Ce dépôt ne contient **pas** l'interface mobile. Ne pas modifier le format des DTO, routes, réponses d'authentification, règles d'accès média ou deep links sans une vérification simultanée dans le dépôt mobile. Les clés des services tiers, les accès serveurs, les sauvegardes et les procédures de rollback doivent être transférés par un canal sécurisé, séparément de GitHub.
