@@ -1,0 +1,34 @@
+# Compose uniquement pour postes de developpement locaux.
+# Identifiants locaux non reutilisables en production.
+services:
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: himba_dev
+      POSTGRES_USER: himba
+      POSTGRES_PASSWORD: himba_local_password
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - himba_postgres_dev:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U himba -d himba_dev"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - himba_redis_dev:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+volumes:
+  himba_postgres_dev:
+  himba_redis_dev:
