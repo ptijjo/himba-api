@@ -1,10 +1,5 @@
 # Himba — API de streaming musical
 
-**Documentation de passation technique — 10 décembre 2026**  
-**Dépôt :** https://github.com/ptijjo/himba-api  
-**Branche étudiée :** `main` — commit `1adae076455b93a7a60bfd86cf2f2547d877d120`  
-**Périmètre :** API backend uniquement. L'application mobile se trouve dans un dépôt distinct et n'a pas encore été auditée.
-
 ## Présentation
 
 Himba est une plateforme de streaming et de vente de musique. L'API gère notamment les comptes auditeurs et artistes, les publications de titres et d'albums, la bibliothèque personnelle, les favoris et playlists, les lectures et recommandations, les achats, les notifications, le signalement et la modération. L'accès artiste est associé à un parcours de vérification d'identité (Stripe Connect ou manuel). Les paiements utilisent Stripe et Hub2 (Mobile Money).
