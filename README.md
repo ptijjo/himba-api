@@ -77,7 +77,3 @@ npm run prisma:studio
 ```
 
 `npm run prisma:migrate` exécute `prisma migrate dev` (développement). Pour un déploiement non interactif, utiliser `npx prisma migrate deploy` après sauvegarde de la base.
-
-## Important pour le successeur
-
-Ce dépôt ne contient **pas** l'interface mobile. Ne pas modifier le format des DTO, routes, réponses d'authentification, règles d'accès média ou deep links sans une vérification simultanée dans le dépôt mobile. Les clés des services tiers, les accès serveurs, les sauvegardes et les procédures de rollback doivent être transférés par un canal sécurisé, séparément de GitHub.
